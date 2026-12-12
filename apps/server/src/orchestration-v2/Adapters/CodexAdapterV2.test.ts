@@ -672,6 +672,7 @@ function makeCodexReplayTurn(input: {
 
 function codexReplayPreamble(input: {
   readonly backgroundCompaction?: boolean;
+  readonly contextWindow?: number;
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
   readonly prompt: string;
@@ -724,13 +725,18 @@ function codexReplayPreamble(input: {
         id: 2,
         method: "thread/start",
         params: {
-          config: input.backgroundCompaction
-            ? {
-                ...CodexAdapterV2.CODEX_THREAD_CONFIG,
-                "features.async_compaction": true,
-                suppress_unstable_features_warning: true,
-              }
-            : CodexAdapterV2.CODEX_THREAD_CONFIG,
+          config: {
+            ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+            ...(input.backgroundCompaction
+              ? {
+                  "features.async_compaction": true,
+                  suppress_unstable_features_warning: true,
+                }
+              : {}),
+            ...(input.contextWindow === undefined
+              ? {}
+              : { model_context_window: input.contextWindow }),
+          },
         },
       },
     },
@@ -4860,6 +4866,106 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         null,
       ]);
     }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("reloads only the selected Codex thread when its context window changes", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "context-window-thread";
+      const exchange = (
+        id: number,
+        method: string,
+        params: unknown,
+        result: unknown,
+      ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+        { type: "expect_outbound", label: method, frame: { id, method, params } },
+        { type: "emit_inbound", label: method, frame: { id, result } },
+      ];
+      const resume = (id: number, window: number) =>
+        exchange(
+          id,
+          "thread/resume",
+          {
+            threadId: nativeThreadId,
+            excludeTurns: true,
+            config: { ...CodexAdapterV2.CODEX_THREAD_CONFIG, model_context_window: window },
+          },
+          { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+        );
+      const unload = (id: number) =>
+        exchange(
+          id,
+          "thread/unsubscribe",
+          { threadId: nativeThreadId },
+          { status: "unsubscribed" },
+        );
+      const readConfig = (id: number) =>
+        exchange(
+          id,
+          "config/read",
+          { cwd: CODEX_TEST_RUNTIME_POLICY.cwd, includeLayers: false },
+          { config: {}, origins: {} },
+        );
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-context-window",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused",
+              prompt: "unused",
+              contextWindow: 272_000,
+            }).slice(0, 5),
+            ...readConfig(3),
+            ...unload(4),
+            ...resume(5, 600_000),
+            ...resume(6, 600_000),
+            ...readConfig(7),
+            ...unload(8),
+            ...resume(9, 272_000),
+            ...resume(10, 272_000),
+          ],
+        }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        Effect.succeed([
+          {
+            slug: CODEX_TEST_MODEL_SELECTION.model,
+            name: "Context window test model",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "contextWindow",
+                  label: "Context",
+                  type: "select",
+                  options: [
+                    { id: "272000", label: "Standard", isDefault: true },
+                    { id: "600000", label: "Long" },
+                  ],
+                },
+              ],
+            },
+          },
+        ]),
+      );
+      let providerThread = harness.providerThread;
+      for (const value of ["600000", "600000", "272000", "1000000"]) {
+        providerThread = yield* harness.runtime.resumeThread({
+          providerThread,
+          modelSelection: {
+            ...CODEX_TEST_MODEL_SELECTION,
+            options: [{ id: "contextWindow", value }],
+          },
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        assert.equal(providerThread.nativeThreadRef?.nativeId, nativeThreadId);
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // regression: a thread loaded without its effort ignored a higher turn/start effort

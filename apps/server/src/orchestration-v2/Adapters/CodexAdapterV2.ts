@@ -130,7 +130,10 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
-import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
+import {
+  getCodexContextWindowOverride,
+  getCodexServiceTierOptionValue,
+} from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -1883,6 +1886,7 @@ function codexThreadRuntimeParams(input: {
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly reasoningEffort?: string | undefined;
+  readonly contextWindow?: number | undefined;
   readonly backgroundCompaction: boolean;
 }): {
   readonly cwd?: string;
@@ -1927,6 +1931,7 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.contextWindow === undefined ? {} : { model_context_window: input.contextWindow }),
       ...(input.backgroundCompaction ? CODEX_BACKGROUND_COMPACTION_CONFIG : {}),
       ...(input.reasoningEffort === undefined
         ? {}
@@ -2704,18 +2709,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // fails every turn once one names a stdio MCP server the config no longer defines.
         const loadedConfig = new Map<
           string,
-          { servers: ReadonlySet<string>; backgroundCompaction: boolean }
+          {
+            servers: ReadonlySet<string>;
+            backgroundCompaction: boolean;
+            contextWindow: number | undefined;
+          }
         >();
         const recordLoad = (
           id: string,
           names: CodexMcpServerNames,
           backgroundCompaction: boolean,
+          contextWindow: number | undefined,
         ) => {
           const previous = loadedConfig.get(id);
           loadedConfig.set(id, {
             servers: new Set([...(previous?.servers ?? []), ...names.all]),
             // An in-place resume cannot change async compaction.
             backgroundCompaction: previous?.backgroundCompaction ?? backgroundCompaction,
+            contextWindow: previous === undefined ? contextWindow : previous.contextWindow,
           });
         };
         /** Codex acceptForSession covers only the exact command or patch, not future commands. */
@@ -8718,13 +8729,55 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
+        // Untraced: the run's event stream calls this once per provider event.
+        const hasPendingBackgroundWorkForThread = Effect.fnUntraced(function* (
+          providerThread: OrchestrationV2ProviderThread,
+        ) {
+          const contexts = [
+            ...(yield* Ref.get(activeTurns)).values(),
+            ...(yield* Ref.get(settledTurns)).values(),
+          ];
+          const roots = contexts.filter(
+            (context) => context.providerThread.id === providerThread.id,
+          );
+          for (const context of contexts) {
+            if (!roots.some((root) => context === root || isDescendantCodexTurn(context, root)))
+              continue;
+            if (yield* turnHasRetainedBackgroundWork(context.nativeTurnId)) return true;
+            if (
+              context.subagent !== null &&
+              (yield* Ref.get(activeTurns)).has(context.nativeTurnId)
+            )
+              return true;
+          }
+          return false;
+        });
+
         // Codex refuses to resume a session archived elsewhere until it is unarchived, and
         // one it is still unloading after thread/unsubscribe until it emits thread/closed.
         const resumeNativeThread = Effect.fn("CodexAdapterV2.resumeNativeThread")(function* (
           threadId: string,
           mcpServerNames: CodexMcpServerNames,
           params: Record<string, unknown> & ReturnType<typeof codexThreadRuntimeParams>,
+          contextSelectionThread?: OrchestrationV2ProviderThread,
         ) {
+          const configuredWindow = params.config.model_context_window;
+          const contextWindow = typeof configuredWindow === "number" ? configuredWindow : undefined;
+          const previous = loadedConfig.get(threadId);
+          if (
+            contextSelectionThread !== undefined &&
+            previous !== undefined &&
+            previous.contextWindow !== contextWindow
+          ) {
+            if (yield* hasPendingBackgroundWorkForThread(contextSelectionThread)) {
+              return yield* toProtocolError(
+                "Wait for the thread's background work to finish before changing the context window.",
+              );
+            }
+            // Resuming a loaded Codex thread keeps its old config.
+            yield* unsubscribeNativeThread(threadId);
+            loadedConfig.delete(threadId);
+          }
           const resume = client.raw.request("thread/resume", { threadId, ...params });
           return yield* resume.pipe(
             Effect.catchTags({
@@ -8751,6 +8804,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId,
                   mcpServerNames,
                   params.config["features.async_compaction"] === true,
+                  contextWindow,
                 ),
               ),
             ),
@@ -8839,27 +8893,48 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               config === undefined ? undefined : codexMcpServerNames(config.mcp_servers);
             const pinned = loadedConfig.get(threadId);
             const asyncCompaction = yield* backgroundCompactionEnabled;
+            const contextWindow = getCodexContextWindowOverride(models, turnInput.modelSelection);
+            const contextChanged = pinned !== undefined && pinned.contextWindow !== contextWindow;
+            if (contextChanged && mcpServerNames === undefined) {
+              return yield* toProtocolError(
+                "Could not read Codex config to change the context window.",
+              );
+            }
             // Reloading without the server list would lose the user's disabled MCP overrides.
             if (
               pinned !== undefined &&
               mcpServerNames !== undefined &&
-              (pinned.backgroundCompaction !== asyncCompaction ||
+              (contextChanged ||
+                pinned.backgroundCompaction !== asyncCompaction ||
                 [...pinned.servers].some((name) => !mcpServerNames.all.includes(name)))
             ) {
-              // Only a fresh load drops the removed server's override or changes async compaction.
-              // Like withLoadedThread, resume with the thread's saved model and cwd.
-              yield* unsubscribeNativeThread(threadId);
-              loadedConfig.delete(threadId);
-              yield* resumeNativeThread(threadId, mcpServerNames, {
-                excludeTurns: true,
-                ...codexThreadRuntimeParams({
-                  backgroundCompaction: asyncCompaction,
-                  threadId: turnInput.threadId,
-                  mcpSession,
-                  mcpServerNames,
-                  reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
-                }),
-              }).pipe(withAppServerDeadline("thread/resume"));
+              if (!contextChanged) {
+                // Only a fresh load drops the removed server's override or changes async compaction.
+                yield* unsubscribeNativeThread(threadId);
+                loadedConfig.delete(threadId);
+              }
+              yield* resumeNativeThread(
+                threadId,
+                mcpServerNames,
+                {
+                  excludeTurns: true,
+                  ...codexThreadRuntimeParams({
+                    backgroundCompaction: asyncCompaction,
+                    threadId: turnInput.threadId,
+                    mcpSession,
+                    mcpServerNames,
+                    contextWindow,
+                    ...(contextChanged
+                      ? {
+                          modelSelection: turnInput.modelSelection,
+                          runtimePolicy: turnInput.runtimePolicy,
+                        }
+                      : {}),
+                    reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
+                  }),
+                },
+                contextChanged ? turnInput.providerThread : undefined,
+              ).pipe(withAppServerDeadline("thread/resume"));
             }
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
@@ -9445,27 +9520,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             return false;
           }),
-          // Untraced: the run's event stream calls this once per provider event.
-          hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread) {
-            const contexts = [
-              ...(yield* Ref.get(activeTurns)).values(),
-              ...(yield* Ref.get(settledTurns)).values(),
-            ];
-            const roots = contexts.filter(
-              (context) => context.providerThread.id === providerThread.id,
-            );
-            for (const context of contexts) {
-              if (!roots.some((root) => context === root || isDescendantCodexTurn(context, root)))
-                continue;
-              if (yield* turnHasRetainedBackgroundWork(context.nativeTurnId)) return true;
-              if (
-                context.subagent !== null &&
-                (yield* Ref.get(activeTurns)).has(context.nativeTurnId)
-              )
-                return true;
-            }
-            return false;
-          }),
+          hasPendingBackgroundWorkForThread,
           ensureThread: (threadInput) =>
             rejectIfRetired.pipe(
               Effect.andThen(ensureInitialized),
@@ -9477,14 +9532,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   backgroundCompactionEnabled,
                 ]),
               ),
-              Effect.flatMap(([mcpSession, mcpServerNames, models, backgroundCompaction]) =>
-                client
+              Effect.flatMap(([mcpSession, mcpServerNames, models, backgroundCompaction]) => {
+                const contextWindow = getCodexContextWindowOverride(
+                  models,
+                  threadInput.modelSelection,
+                );
+                return client
                   .request("thread/start", {
                     ...codexThreadRuntimeParams({
                       backgroundCompaction,
                       threadId: threadInput.threadId,
                       mcpSession,
                       mcpServerNames,
+                      contextWindow,
                       modelSelection: threadInput.modelSelection,
                       runtimePolicy: threadInput.runtimePolicy,
                       reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
@@ -9496,11 +9556,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   .pipe(
                     Effect.tap((response) =>
                       Effect.sync(() => {
-                        recordLoad(response.thread.id, mcpServerNames, backgroundCompaction);
+                        recordLoad(
+                          response.thread.id,
+                          mcpServerNames,
+                          backgroundCompaction,
+                          contextWindow,
+                        );
                       }),
                     ),
-                  ),
-              ),
+                  );
+              }),
               Effect.tap((response) => {
                 appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
                 return reportStartupPhase();
@@ -9533,32 +9598,40 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);
               const asyncCompaction = yield* backgroundCompactionEnabled;
-              const resume = resumeNativeThread(nativeThreadId, mcpServerNames, {
-                excludeTurns: true,
-                ...codexThreadRuntimeParams({
-                  backgroundCompaction: asyncCompaction,
-                  threadId: appThreadId,
-                  mcpSession: yield* readMcpSession(appThreadId),
-                  mcpServerNames,
-                  ...(threadInput.modelSelection === undefined
+              const models = yield* adapterOptions.models ?? Effect.succeed([]);
+              const contextWindow = getCodexContextWindowOverride(
+                models,
+                threadInput.modelSelection,
+              );
+              const resume = resumeNativeThread(
+                nativeThreadId,
+                mcpServerNames,
+                {
+                  excludeTurns: true,
+                  ...codexThreadRuntimeParams({
+                    backgroundCompaction: asyncCompaction,
+                    threadId: appThreadId,
+                    mcpSession: yield* readMcpSession(appThreadId),
+                    mcpServerNames,
+                    contextWindow,
+                    ...(threadInput.modelSelection === undefined
+                      ? {}
+                      : {
+                          modelSelection: threadInput.modelSelection,
+                          // A loaded thread runs at its load effort; a higher turn/start effort is ignored.
+                          reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
+                        }),
+                    ...(threadInput.runtimePolicy === undefined
+                      ? {}
+                      : { runtimePolicy: threadInput.runtimePolicy }),
+                  }),
+                  ...(threadInput.restartContinuationRunId === undefined ||
+                  threadInput.runtimePolicy === undefined
                     ? {}
-                    : {
-                        modelSelection: threadInput.modelSelection,
-                        // A loaded thread runs at its load effort; a higher turn/start effort is ignored.
-                        reasoningEffort: codexReasoningEffort(
-                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
-                          threadInput.modelSelection,
-                        ),
-                      }),
-                  ...(threadInput.runtimePolicy === undefined
-                    ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
-                }),
-                ...(threadInput.restartContinuationRunId === undefined ||
-                threadInput.runtimePolicy === undefined
-                  ? {}
-                  : yield* codexLoadPermissions(threadInput.runtimePolicy)),
-              });
+                    : yield* codexLoadPermissions(threadInput.runtimePolicy)),
+                },
+                threadInput.modelSelection === undefined ? undefined : threadInput.providerThread,
+              );
               // Codex resumes an active goal's turns right after the response; own them before it.
               const previousRoot = rootProviderThreads.get(nativeThreadId);
               rootProviderThreads.set(nativeThreadId, threadInput.providerThread);
@@ -10826,6 +10899,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const boundary = yield* resolveCodexForkBoundary(threadInput);
               const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);
               const forkBackgroundCompaction = yield* backgroundCompactionEnabled;
+              const models = yield* adapterOptions.models ?? Effect.succeed([]);
+              const contextWindow = getCodexContextWindowOverride(
+                models,
+                threadInput.modelSelection,
+              );
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
@@ -10835,14 +10913,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId: threadInput.targetThreadId,
                   mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
                   mcpServerNames,
+                  contextWindow,
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : {
                         modelSelection: threadInput.modelSelection,
-                        reasoningEffort: codexReasoningEffort(
-                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
-                          threadInput.modelSelection,
-                        ),
+                        reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
                       }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
@@ -10871,7 +10947,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
-              recordLoad(response.thread.id, mcpServerNames, forkBackgroundCompaction);
+              recordLoad(
+                response.thread.id,
+                mcpServerNames,
+                forkBackgroundCompaction,
+                contextWindow,
+              );
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {
                 const { historyMode } = yield* ensureInitialized.pipe(

@@ -51,6 +51,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import { getCodexContextWindowOption } from "../codexModelOptions.ts";
 import {
   codexRateLimitsFailureMessage,
   codexRateLimitsToLimits,
@@ -478,7 +479,29 @@ function appendCustomCodexModels(
   customModels: ReadonlyArray<CustomModelSetting>,
 ): ReadonlyArray<ServerProviderModel> {
   const fallbackCapabilities = models.find((model) => model.capabilities)?.capabilities ?? null;
-  return providerModelsFromSettings(models, customModels, fallbackCapabilities);
+  const configured = providerModelsFromSettings(models, customModels, fallbackCapabilities);
+  const contextWindows = new Map(
+    customModels.flatMap((entry) => {
+      if (typeof entry === "string") return [];
+      const option = getCodexContextWindowOption(entry.capabilities?.optionDescriptors);
+      return option === undefined ? [] : [[entry.slug, option] as const];
+    }),
+  );
+  if (contextWindows.size === 0) return configured;
+  return configured.map((model) => {
+    const option = contextWindows.get(model.slug);
+    if (option === undefined) return model;
+    return {
+      ...model,
+      capabilities: createModelCapabilities({
+        ...model.capabilities,
+        optionDescriptors: [
+          ...(model.capabilities?.optionDescriptors ?? []).filter(({ id }) => id !== option.id),
+          option,
+        ],
+      }),
+    };
+  });
 }
 
 function parseCodexSkillsListResponse(
